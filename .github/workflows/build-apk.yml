@@ -1,0 +1,132 @@
+name: Build PocketPal Custom APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout PocketPal AI
+        uses: actions/checkout@v4
+        with:
+          repository: a-ghorbani/pocketpal-ai
+          fetch-depth: 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Yarn dependencies
+        run: |
+          corepack enable || npm install -g yarn@1.22.22
+          yarn install
+
+      - name: Apply custom model path patch & permissions
+        run: |
+          python3 - << 'EOF'
+          import os
+
+          NEW_EXPR = "(RNFS.DownloadDirectoryPath + '/PocketPal')"
+          OLD = "RNFS.DocumentDirectoryPath"
+          target_files = [
+              "src/store/ModelStore.ts",
+              "src/utils/pathGuard.ts",
+              "src/screens/ModelsScreen/ModelsScreen.tsx",
+              "src/utils/backupExclusion.ts",
+          ]
+
+          for rel in target_files:
+              if not os.path.exists(rel):
+                  print(f"Skip: {rel}")
+                  continue
+              with open(rel, "r", encoding="utf-8") as f:
+                  lines = f.readlines()
+              out = []
+              changed = 0
+              for line in lines:
+                  s = line.lstrip()
+                  if (not s.startswith(("*", "//", "/*"))) and (OLD in line):
+                      line = line.replace(OLD, NEW_EXPR)
+                      changed += 1
+                  out.append(line)
+              with open(rel, "w", encoding="utf-8") as f:
+                  f.writelines(out)
+              print(f"Patched {rel}: {changed} lines")
+
+          mp = "android/app/src/main/AndroidManifest.xml"
+          with open(mp, "r", encoding="utf-8") as f:
+              m = f.read()
+          perm = "android.permission.MANAGE_EXTERNAL_STORAGE"
+          if perm not in m:
+              line = f'    <uses-permission android:name="{perm}" />'
+              if "<application" in m:
+                  m = m.replace("<application", f"{line}\n\n    <application", 1)
+              else:
+                  m = m.replace("</manifest>", f"{line}\n</manifest>", 1)
+              with open(mp, "w", encoding="utf-8") as f:
+                  f.write(m)
+              print("Added MANAGE_EXTERNAL_STORAGE")
+          EOF
+
+      - name: Create placeholder google-services.json
+        run: |
+          cat << 'EOF' > android/app/google-services.json
+          {
+            "project_info": {
+              "project_number": "123456789000",
+              "project_id": "pocketpal-custom-build",
+              "storage_bucket": "pocketpal-custom-build.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:123456789000:android:0000000000000000000000",
+                  "android_client_info": {
+                    "package_name": "com.pocketpalai"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyDummyKeyForCustomLocalBuild000000"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+
+      - name: Build Debug APK (arm64-v8a)
+        env:
+          NODE_OPTIONS: "--max-old-space-size=6144"
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleProdDebug \
+            --no-daemon \
+            -PreactNativeArchitectures=arm64-v8a
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketPal-Custom-APK
+          path: android/app/build/outputs/apk/prod/debug/*.apk
